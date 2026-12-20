@@ -68,7 +68,8 @@ format-check:
 # Coverage runs against a hermetic temp-dir copy of the sources:
 # undercover silently skips instrumentation when a .elc shadows the
 # source, and the parallel pre-commit jobs byte-compile in the working
-# tree while this runs.
+# tree while this runs.  The copies are all top-level files, so strip
+# the temporary directory from LCOV source paths before removing it.
 coverage:
 	rm -rf coverage
 	mkdir -p coverage
@@ -79,13 +80,14 @@ coverage:
 	(cd "$$tmpdir" && UNDERCOVER_FORCE=true $(EMACS) -Q --batch -L . \
 	  -l scripts/coverage.el $(addprefix -l ,$(TEST_FILES)) \
 	  -f ert-run-tests-batch-and-exit); \
-	cp "$$tmpdir/coverage/lcov.info" coverage/lcov.info
+	sed 's|^SF:.*/|SF:|' "$$tmpdir/coverage/lcov.info" > coverage/lcov.info
 
+# The Linux Nix sandbox provides bash on PATH but not /usr/bin/env.
 coverage-check: coverage
-	scripts/coverage-check.sh
+	bash scripts/coverage-check.sh
 
 coverage-baseline: coverage
-	scripts/coverage-check.sh --update
+	bash scripts/coverage-check.sh --update
 
 coverage-html: coverage
 	genhtml -o coverage/html coverage/lcov.info
