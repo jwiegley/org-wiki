@@ -22,7 +22,33 @@
         let
           inherit (pkgs) lib;
 
-          emacsPackages = pkgs.emacsPackagesFor pkgs.emacs-nox;
+          # ELPA retired the snapshot's Org tarball.  Pin a release for
+          # both direct and transitive users without moving nixpkgs.
+          emacsPackages = (pkgs.emacsPackagesFor pkgs.emacs-nox).overrideScope (
+            _final: prev: {
+              org = prev.melpaBuild rec {
+                pname = "org";
+                version = "9.8.7";
+                src = pkgs.fetchgit {
+                  name = "org-mode";
+                  url = "https://git.savannah.gnu.org/git/emacs/org-mode.git";
+                  rev = "refs/tags/release_${version}";
+                  hash = "sha256-7ZmwAkVjEf+a8I9zBE9IMdGdvTdDwM8DXFkG+f1oHZo=";
+                };
+                nativeBuildInputs = [ pkgs.texinfo ];
+                preBuild = ''
+                  make autoloads ORGVERSION=${version} GITVERSION=release_${version}
+                '';
+                files = ''
+                  ("lisp/*.el"
+                   ("etc" "etc/ORG-NEWS")
+                   ("etc/styles" "etc/styles/*")
+                   ("etc/csl" "etc/csl/*")
+                   ("etc/schema" "etc/schema/*"))
+                '';
+              };
+            }
+          );
 
           # The nixpkgs MELPA snapshot predates the
           # mcp-server-lib-register-server API (0.4.0) that both the
