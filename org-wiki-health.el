@@ -58,6 +58,52 @@
         :file (plist-get node :file)
         :detail detail))
 
+(defvar org-wiki--org-root "~/org/"
+  "Root of the local Org corpus allowed for non-wiki references.")
+
+(defun org-wiki--count-org-targets (file counts)
+  "Count requested non-wiki ID properties in FILE in the table COUNTS.
+Only initialize Org for files with a possible match.  Never visit the
+file, run its local variables or update the user's ID index."
+  (with-temp-buffer
+    (insert-file-contents file)
+    (let ((case-fold-search t))
+      (while (re-search-forward "^[ \t]*:ID:[ \t]+\\([^ \t\n]+\\)[ \t]*$" nil t)
+        (let ((id (downcase (match-string-no-properties 1))))
+          (when (gethash id counts)
+            (save-excursion
+              (unless (derived-mode-p 'org-mode)
+                (delay-mode-hooks (org-mode)))
+              ;; A literal example is not a property, and a wiki file's
+              ;; top drawer is a read alias, not a canonical citation.
+              (when (and (eq (org-element-type (org-element-at-point))
+                             'node-property)
+                         (equal id (downcase (or (org-entry-get nil "ID") "")))
+                         (not (org-wiki-node-p))
+                         (not (and (org-before-first-heading-p)
+                                   (org-wiki--goto-wiki-heading))))
+                (cl-incf (gethash id counts))))))))))
+
+(defun org-wiki--org-target-counts (nodes by-id)
+  "Count targets of links in NODES not in the wiki table BY-ID.
+An ID index can be stale or retain only one of several definitions.
+Scan the corpus once per report, only when non-wiki links exist."
+  (let ((counts (make-hash-table :test 'equal)))
+    (dolist (node nodes)
+      (dolist (link (plist-get node :links))
+        (let ((id (downcase link)))
+          (unless (gethash id by-id) (puthash id 0 counts)))))
+    (when (and (> (hash-table-count counts) 0)
+               (file-directory-p org-wiki--org-root))
+      ;; Resolve the root alias, but never follow directory or file
+      ;; symlinks below it.  In-tree destinations are already enumerated.
+      (let* ((root (file-truename org-wiki--org-root))
+             (files (directory-files-recursively root "\\.org\\'")))
+        (dolist (file (org-wiki--unique-files (seq-remove #'file-symlink-p files)))
+          (when (file-regular-p file)
+            (org-wiki--count-org-targets file counts)))))
+    counts))
+
 (defun org-wiki--health ()
   "Return a deterministic structural health report for all wiki nodes.
 
@@ -70,20 +116,23 @@ LLM calls and never modifies the corpus."
                                :action #'org-wiki--health-node-at-point))
          (by-id (make-hash-table :test #'equal))
          (inbound (make-hash-table :test #'equal))
-         issues)
+         org-targets issues)
     (dolist (node nodes)
       (when-let* ((id (plist-get node :id))
                   (normalized (downcase id)))
         (puthash normalized (cons node (gethash normalized by-id)) by-id)))
+    (setq org-targets (org-wiki--org-target-counts nodes by-id))
     (dolist (node nodes)
       (dolist (link (plist-get node :links))
         (let ((target (downcase link)))
-          (if (gethash target by-id)
-              (puthash target (1+ (gethash target inbound 0)) inbound)
+          (cond
+           ((gethash target by-id)
+            (cl-incf (gethash target inbound 0)))
+           ((/= 1 (gethash target org-targets))
             (push (org-wiki--health-issue
                    "broken_id_link" node
-                   (format "Unknown or non-canonical wiki id: %s" link))
-                  issues)))))
+                   (format "Unknown, ambiguous or non-canonical id: %s" link))
+                  issues))))))
     (maphash
      (lambda (id matches)
        (when (cdr matches)
@@ -130,7 +179,8 @@ LLM calls and never modifies the corpus."
                        "unreferenced_source" node
                        "No wiki node cites this Source-Record")
                       issues))
-              (unless links
+              (unless (cl-some (lambda (link) (gethash (downcase link) by-id))
+                               links)
                 (push (org-wiki--health-issue
                        "source_without_links" node
                        "Source-Record links to no derived or related node")
@@ -147,7 +197,8 @@ LLM calls and never modifies the corpus."
                    (cl-loop for link in links
                             for target = (downcase link)
                             for matches = (gethash target by-id)
-                            when (or (string-prefix-p "src-" target)
+                            when (or (and (string-prefix-p "src-" target)
+                                          (/= 1 (gethash target org-targets 0)))
                                      (cl-some
                                       (lambda (match)
                                         (equal (plist-get match :kind)

@@ -184,12 +184,36 @@ personal scale; revisit with a cached view if the corpus grows."
             (push file files)))
         (nreverse files)))))
 
-(defun org-wiki--candidate-files ()
-  "Return all files that may contain wiki nodes.
+(defun org-wiki--unique-files (files &optional buffers)
+  "Keep the first spelling of each physical file in FILES.
+With BUFFERS, return visiting buffers where available for `org-ql-select'.
+Preserve missing paths for the caller to diagnose."
+  (let ((seen (make-hash-table :test 'equal))
+        (open (make-hash-table :test 'equal)))
+    ;; Reuse the identity and buffer together: otherwise org-ql would
+    ;; look up every path again with `find-buffer-visiting'.
+    (when buffers
+      (dolist (buffer (buffer-list))
+        (when-let* ((name (buffer-file-name buffer)))
+          (puthash name buffer open))))
+    (cl-loop for file in files
+             for buffer = (gethash file open)
+             for key = (or (and buffer (buffer-local-value 'buffer-file-number buffer))
+                           (let ((attrs (file-attributes file)))
+                             (when (stringp (file-attribute-type attrs))
+                               (setq attrs (file-attributes (file-truename file))))
+                             (and attrs (file-attribute-file-identifier attrs)))
+                           file)
+             unless (gethash key seen)
+             collect (or buffer file) and do (puthash key t seen))))
+
+(defun org-wiki--candidate-files (&optional buffers)
+  "Return files that may contain wiki nodes, or live buffers when BUFFERS.
 The wiki tree is always included; when the org-roam DB is available,
 files elsewhere in the corpus whose nodes carry `:WIKI_KIND:' are
 included too, so that search honors property-only identity."
-  (delete-dups (nconc (org-wiki--all-files) (org-wiki--roam-wiki-files))))
+  (org-wiki--unique-files
+   (nconc (org-wiki--all-files) (org-wiki--roam-wiki-files)) buffers))
 
 (defvar org-wiki--id-last-refresh 0
   "`float-time' of the last cold-path org-id locations refresh.")
@@ -366,11 +390,13 @@ search falls back to a literal string match against `org-ql''s
 relevance ranking."
   (require 'org-ql)
   (let* ((k (or k org-wiki-default-search-limit))
-         (files (org-wiki--candidate-files))
+         (files (org-wiki--candidate-files t))
          (semantic
           (condition-case nil
               (when (org-wiki--semantic-available-p)
-                (org-wiki--semantic-search query files))
+                (org-wiki--semantic-search
+                 query (mapcar (lambda (f) (if (bufferp f) (buffer-file-name f) f))
+                               files)))
             ;; Degraded mode: backend down or misconfigured.
             (error nil))))
     ;; An empty semantic result (no error signaled) also falls through
@@ -430,7 +456,7 @@ no `:WIKI_KIND:' of their own."
                       (sort out (lambda (a b) (> (car a) (car b))))))))))))
 
 (defun org-wiki--text-search (query files)
-  "Return wiki-node summaries matching QUERY literally in FILES."
+  "Return wiki-node summaries matching QUERY literally in FILES or buffers."
   (org-ql-select files
                  `(and (property "WIKI_KIND")
                        (or (heading ,query)

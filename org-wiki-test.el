@@ -59,6 +59,7 @@ paths open buffers, and leaking buffers that visit deleted files
 would let one test see another's stale state."
   (let* ((root (make-temp-file "org-wiki-fixture-" t))
          (org-wiki-root (file-name-as-directory root))
+         (org-wiki--org-root org-wiki-root)
          (org-roam-directory (file-name-as-directory root))
          (org-id-locations (make-hash-table :test 'equal))
          (org-id-locations-file (expand-file-name ".org-id-locations" root))
@@ -905,6 +906,95 @@ Covers the `:id_not_in_file' branch of `org-wiki--goto-id' (a stale
                  (lambda (issue) (plist-get issue :code))
                  (append (plist-get (org-wiki--health) :issues) nil))))
      (should (member "duplicate_id" codes)))))
+
+(ert-deftest org-wiki-test-health-path-aliases ()
+  "Tree and Roam spellings of one file must yield just one node."
+  (org-wiki-test-with-fixtures
+   (let* ((file (org-wiki-test--write-fixture
+                 "wiki/node.org" org-wiki-test--concept-node))
+          (alias (expand-file-name "alias" org-wiki-root))
+          (org-wiki-root (file-name-directory file)))
+     (make-symbolic-link org-wiki-root alias)
+     (cl-letf (((symbol-function 'org-wiki--roam-wiki-files)
+                (lambda () (list (expand-file-name "node.org" alias)))))
+       (should (equal (org-wiki--candidate-files) (list file)))
+       (should (= 1 (plist-get (org-wiki--health) :node-count)))
+       (let ((buffer (find-file-noselect file)))
+         (should (equal (org-wiki--candidate-files t) (list buffer)))
+         (should (= 1 (length (org-wiki--text-search
+                               "Storage" (org-wiki--candidate-files t))))))))))
+
+(ert-deftest org-wiki-test-health-duplicate-headings ()
+  "Two headings in a single file still constitute a duplicate."
+  (org-wiki-test-with-fixtures
+   (org-wiki-test--write-fixture
+    "two.org" (concat org-wiki-test--concept-node org-wiki-test--entity-node
+                      org-wiki-test--concept-node))
+   (let ((report (org-wiki--health)))
+     (should (= 3 (plist-get report :node-count)))
+     (should (seq-some (lambda (issue)
+                         (equal "duplicate_id" (plist-get issue :code)))
+                       (plist-get report :issues))))))
+
+(ert-deftest org-wiki-test-health-org-references ()
+  "Non-wiki file and heading links resolve but are not graph edges."
+  (org-wiki-test-with-fixtures
+   (let ((org-wiki-root (expand-file-name "wiki/" org-wiki-root)))
+     (let ((book (org-wiki-test--write-fixture
+                  "other/book.org"
+                  (concat ":PROPERTIES:\n:ID: book\n:END:\n* Passage\n"
+                          ":PROPERTIES:\n:ID: src-passage\n:END:\n"))))
+       (add-name-to-file book (expand-file-name "alias.org" org-wiki--org-root)))
+     (org-wiki-test--write-fixture
+      "wiki/source.org"
+      (string-replace "[[id:22222222-2222-4222-8222-222222222222]"
+                      "[[id:book]" org-wiki-test--health-source-node))
+     (org-wiki-test--write-fixture
+      "wiki/concept.org"
+      (string-replace "src-11111111-1111-4111-8111-111111111111"
+                      "src-passage" org-wiki-test--health-concept-node))
+     (let ((report (org-wiki--health)))
+       (should (= 2 (plist-get report :node-count)))
+       (should (equal (mapcar (lambda (issue) (plist-get issue :code))
+                              (plist-get report :issues))
+                      '("orphan_node" "source_ids_mismatch"
+                        "source_without_links" "unreferenced_source")))))))
+
+(ert-deftest org-wiki-test-health-invalid-org-targets ()
+  "Reject ambiguous, stale, spurious, escaping and noncanonical IDs."
+  (org-wiki-test-with-fixtures
+   (let* ((org-wiki--org-root (expand-file-name "org/" org-wiki-root))
+          (org-wiki-root (expand-file-name "wiki/" org-wiki--org-root))
+          (outside (org-wiki-test--write-fixture
+                    "outside.org" "* No\n:PROPERTIES:\n:ID: outside\n:END:\n"))
+          (other (org-wiki-test--write-fixture
+                  "org/one.org"
+                  (concat "* A\n:PROPERTIES:\n:ID: twice\n:END:\n"
+                          "* B\n:PROPERTIES:\n:ID: repeated\n:END:\n"
+                          "* C\n:PROPERTIES:\n:ID: repeated\n:END:\n"
+                          "#+begin_example\n:ID: fake\n#+end_example\n")))
+          (ids '("outside" "twice" "repeated" "stale" "fake" "missing"
+                 "11111111-1111-4111-8111-111111111111")))
+     (make-symbolic-link outside (expand-file-name "escape.org" org-wiki--org-root))
+     (puthash "outside" outside org-id-locations)
+     (puthash "stale" other org-id-locations)
+     (puthash "twice" other org-id-locations)
+     (org-wiki-test--write-fixture
+      "org/two.org" "* Another\n:PROPERTIES:\n:ID: twice\n:END:\n")
+     (org-wiki-test--write-fixture
+      "org/wiki/source.org" org-wiki-test--health-source-node)
+     (org-wiki-test--write-fixture
+      "org/wiki/concept.org"
+      (concat org-wiki-test--health-concept-node
+              (mapconcat (lambda (id) (format "[[id:%s]]" id)) ids "\n")))
+     (let ((issues (plist-get (org-wiki--health) :issues)))
+       (should (= (length ids) (length issues)))
+       (dolist (id ids)
+         (should (seq-some
+                  (lambda (issue)
+                    (and (equal "broken_id_link" (plist-get issue :code))
+                         (string-suffix-p id (plist-get issue :detail))))
+                  issues)))))))
 
 (ert-deftest org-wiki-test-health-mcp-tool-returns-json ()
   "The read-only MCP health tool returns structured JSON."
